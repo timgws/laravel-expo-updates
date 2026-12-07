@@ -57,17 +57,8 @@ class ManifestService
 
         \Illuminate\Support\Facades\Log::info('Manifest found', ['id' => $manifest->id]);
 
-        $extra = is_array($manifest->extra) ? $manifest->extra : [];
+        $extra = $this->buildExtra($project, $manifest, $runtimeVersion);
 
-        if (!isset($extra['expoClient'])) {
-            $extra['scopeKey'] = $project->slug ?? \Illuminate\Support\Str::slug(config('app.name', 'expo-app'));
-            $extra['expoClient'] = [
-                'name' => $project->name ?? config('app.name', 'Expo App'),
-                'slug' => $project->slug ?? \Illuminate\Support\Str::slug(config('app.name', 'expo-app')),
-                'version' => $project->version ?? '0.0.0',
-                'runtimeVersion' => $runtimeVersion
-            ];
-        }
         return [
             'id' => $manifest->id,
             'createdAt' => $manifest->created_at->toISOString(),
@@ -80,6 +71,39 @@ class ManifestService
                 ->toArray(),
             'metadata' => $manifest->metadata,
             'extra' => $extra,
+        ];
+    }
+
+    /**
+     * Build the manifest "extra" field as the Expo Updates protocol expects it:
+     * { expoClient: <the app's Expo config>, scopeKey }.
+     *
+     * Manifests uploaded before the full expoconfig.json was kept only stored
+     * its version and extra (under "expoClientVersion" / "expoClientVersionExtra");
+     * for those, expoClient is rebuilt from what is available.
+     */
+    protected function buildExtra(Project $project, Manifest $manifest, string $runtimeVersion): array
+    {
+        $stored = is_array($manifest->extra) ? $manifest->extra : [];
+        $slug = $project->slug ?? \Illuminate\Support\Str::slug(config('app.name', 'expo-app'));
+
+        if (isset($stored['expoClient']) && is_array($stored['expoClient'])) {
+            $expoClient = $stored['expoClient'];
+        } else {
+            $expoClient = [
+                'name' => $project->name ?? config('app.name', 'Expo App'),
+                'slug' => $slug,
+                'version' => $stored['expoClientVersion'] ?? $project->version ?? '0.0.0',
+                'runtimeVersion' => $runtimeVersion,
+            ];
+            if (!empty($stored['expoClientVersionExtra'])) {
+                $expoClient['extra'] = $stored['expoClientVersionExtra'];
+            }
+        }
+
+        return [
+            'expoClient' => $expoClient,
+            'scopeKey' => $stored['scopeKey'] ?? $slug,
         ];
     }
 
@@ -210,9 +234,10 @@ class ManifestService
             $manifest->platform = $platform;
             $manifest->runtime_version = $runtimeVersion;
             $manifest->metadata = $metadata;
+            // keep the whole expoconfig.json: it is served as extra.expoClient
+            // (Constants.expoConfig on the device)
             $manifest->extra = [
-                'expoClientVersion' => $expoConfig['version'] ?? null,
-                'expoClientVersionExtra' => $expoConfig['extra'] ?? null,
+                'expoClient' => $expoConfig,
             ];
             $manifest->save();
             return $manifest;

@@ -81,15 +81,16 @@ class ExpoUpdatesControllerTest extends TestCase
         $this->assertNotNull($manifestPart, 'La partie manifeste doit être présente');
         $this->assertStringContainsString('expo-signature:', $manifestPart, 'La signature doit être dans la partie manifeste');
 
-        // Vérifie qu'une partie asset existe bien
-        $assetPart = null;
+        // Only the "manifest" and "extensions" parts are sent: the client
+        // downloads the files itself from their url
+        $names = [];
         foreach ($parts as $part) {
-            if (str_contains($part, 'Content-Disposition: attachment; filename="test.js"')) {
-                $assetPart = $part;
-                break;
+            if (preg_match('/Content-Disposition: form-data; name="([^"]+)"/', $part, $m)) {
+                $names[] = $m[1];
             }
         }
-        $this->assertNotNull($assetPart, 'La partie asset doit être présente');
+        $this->assertSame(['manifest', 'extensions'], $names);
+        $this->assertStringNotContainsString('console.log("multipart")', $body, 'Asset contents must not be included');
     }
 
     /** @test */

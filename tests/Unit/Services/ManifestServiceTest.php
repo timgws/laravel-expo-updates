@@ -133,8 +133,7 @@ class ManifestServiceTest extends TestCase
         $this->assertEquals('1.0.0', $manifest->runtime_version);
         $this->assertEquals(['commitHash' => 'abc123'], $manifest->metadata);
         $this->assertEquals([
-            'expoClientVersion' => '1.0.0',
-            'expoClientVersionExtra' => ['test' => 'value']
+            'expoClient' => ['version' => '1.0.0', 'extra' => ['test' => 'value']],
         ], $manifest->extra);
     }
 
