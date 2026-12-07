@@ -101,78 +101,27 @@ class ExpoUpdatesController extends Controller
                 implode("\r\n", $manifestPartHeaders) . "\r\n\r\n" .
                 $manifestJson . "\r\n";
 
-            // Parts 2+: Assets (launchAsset + other assets)
-            $assets = [];
-            if (isset($manifest['launchAsset'])) {
-                $assets[] = $manifest['launchAsset'];
-            }
-            if (!empty($manifest['assets'])) {
-                $assets = array_merge($assets, $manifest['assets']);
-            }
-
-            // Filter out platform-specific bundles that don't match current platform
-            // We need to check the actual file path, not the flat key
-            $manifestId = $manifest['id'] ?? null;
-            $assets = array_filter($assets, function($asset) use ($platform, $manifestId) {
-                // Fetch asset model to get original path
-                $assetModel = \LaravelExpoUpdates\Models\Asset::where('manifest_id', $manifestId)
-                    ->where('key', $asset['key'] ?? null)
-                    ->first();
-                
-                if (!$assetModel) {
-                    return false; // Asset not found, exclude
+            // Part 2: extensions (asset request headers). Only "manifest", "extensions"
+            // and "directive" belong in this response: the client downloads launchAsset
+            // and assets itself by their url, and only those it does not already have.
+            $assetRequestHeaders = [];
+            $assetKeys = array_filter(array_merge(
+                [$manifest['launchAsset']['key'] ?? null],
+                array_map(fn ($asset) => $asset['key'] ?? null, $manifest['assets'] ?? [])
+            ));
+            foreach ($assetKeys as $assetKey) {
+                $headers = $this->assetService->getAssetHeaders($project, $assetKey);
+                if (!empty($headers)) {
+                    $assetRequestHeaders[$assetKey] = $headers;
                 }
-                
-                // Check if it's a platform-specific JS bundle using the stored path
-                if (preg_match('#_expo/static/js/(ios|android|web)/#', $assetModel->path, $matches)) {
-                    $assetPlatform = $matches[1];
-                    // Only include if it matches the requested platform
-                    return $assetPlatform === $platform;
-                }
-                
-                // Include all other assets (shared resources like images, fonts)
-                return true;
-            });
-
-            \Illuminate\Support\Facades\Log::info('Serving assets in multipart response', [
-                'manifest_id' => $manifest['id'] ?? 'unknown',
-                'platform' => $platform,
-                'total_assets' => count($assets),
-                'asset_keys' => array_map(fn($a) => $a['key'] ?? 'unknown', $assets)
-            ]);
-
-            foreach ($assets as $asset) {
-                // Fetch full asset model to get storage path
-                $assetModel = \LaravelExpoUpdates\Models\Asset::where('key', $asset['key'] ?? null)
-                    ->where('url', $asset['url'] ?? null)
-                    ->first();
-                $assetPath = $assetModel ? \Illuminate\Support\Facades\Storage::disk(config('expo-updates.assets.disk'))->path($assetModel->path) : null;
-                $assetContent = ($assetPath && file_exists($assetPath)) ? file_get_contents($assetPath) : null;
-                
-                \Illuminate\Support\Facades\Log::info('Asset download', [
-                    'key' => $asset['key'] ?? 'unknown',
-                    'url' => $asset['url'] ?? 'unknown',
-                    'path' => $assetPath,
-                    'file_exists' => $assetPath ? file_exists($assetPath) : false,
-                    'content_size' => $assetContent ? strlen($assetContent) : 0,
-                    'content_type' => $asset['contentType'] ?? 'application/octet-stream'
-                ]);
-                
-                if ($assetContent === null) continue;
-                $contentType = $asset['contentType'] ?? 'application/octet-stream';
-                
-                // Use only the basename for Content-Disposition filename
-                // to avoid client-side path issues
-                $key = $asset['key'] ?? 'asset';
-                $filename = basename($key);
-                
-                $parts[] =
-                    "--$boundary\r\n" .
-                    "Content-Type: $contentType\r\n" .
-                    "Content-Disposition: inline; filename=\"$filename\"\r\n" .
-                    "Content-Location: $key\r\n\r\n" .
-                    $assetContent . "\r\n";
             }
+            $extensionsJson = json_encode(['assetRequestHeaders' => (object) $assetRequestHeaders]);
+
+            $parts[] =
+                "--$boundary\r\n" .
+                "Content-Type: application/json\r\n" .
+                "Content-Disposition: form-data; name=\"extensions\"\r\n\r\n" .
+                $extensionsJson . "\r\n";
 
             $parts[] = "--$boundary--\r\n";
             $body = implode('', $parts);
