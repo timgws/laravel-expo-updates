@@ -5,18 +5,34 @@ namespace LaravelExpoUpdates\Http\Controllers;
 use Illuminate\Routing\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use LaravelExpoUpdates\Services\ManifestService;
 use LaravelExpoUpdates\Services\AssetService;
 use LaravelExpoUpdates\Models\Project;
 use LaravelExpoUpdates\Models\Manifest;
+use LaravelExpoUpdates\Exceptions\InvalidUpdateException;
 use ZipArchive;
 
 /**
  * Controller for handling OTA updates uploads.
+ *
+ * Expected zip layout (an `expo export` per platform):
+ *
+ *   expoconfig.json
+ *   ios/metadata.json            fileMetadata.ios: { bundle, assets: [{ path, ext }] }
+ *   ios/_expo/static/js/ios/index-<hash>.hbc
+ *   ios/assets/<hash>
+ *   android/...                  optional, same layout
+ *
+ * The update is built from metadata.json only: its bundle becomes the launch
+ * asset and its assets the manifest assets. Any other file in the zip (web
+ * bundles, named copies of images, index.bundle...) is ignored.
  */
 class UploadController extends Controller
 {
+    protected const PLATFORMS = ['ios', 'android'];
+
     protected $manifestService;
     protected $assetService;
 
@@ -62,47 +78,66 @@ class UploadController extends Controller
         $tempPath = storage_path('app/temp/' . uniqid());
         mkdir($tempPath, 0755, true);
 
+        $storedDirectories = [];
+
         try {
             // Extract the zip file
             $zip = new ZipArchive;
             if ($zip->open($zipFile->getPathname()) !== true) {
-                throw new \Exception('Failed to open zip file');
+                return response()->json(['error' => 'The uploaded file is not a valid zip archive'], 422);
             }
             $zip->extractTo($tempPath);
             $zip->close();
 
             // Read the expo config
-            $expoConfig = json_decode(file_get_contents($tempPath . '/expoconfig.json'), true);
-            if (!$expoConfig) {
-                throw new \Exception('Failed to read expo config');
+            $expoConfigPath = $tempPath . '/expoconfig.json';
+            $expoConfig = is_file($expoConfigPath) ? json_decode(file_get_contents($expoConfigPath), true) : null;
+            if (!is_array($expoConfig)) {
+                return response()->json(['error' => 'expoconfig.json is missing or is not valid JSON'], 422);
             }
 
-            // Process iOS and Android assets
-            $platforms = ['ios', 'android'];
-            foreach ($platforms as $platform) {
+            // Check every platform before creating anything, so that an
+            // incomplete update is never published
+            $updates = [];
+            foreach (self::PLATFORMS as $platform) {
                 $platformPath = $tempPath . '/' . $platform;
                 if (!is_dir($platformPath)) {
                     continue;
                 }
-
-                // Create manifest
-                $manifest = $this->manifestService->createManifest(
-                    $project,
-                    $platform,
-                    $request->runtimeVersion,
-                    [
-                        'commitHash' => $request->commitHash,
-                        'commitMessage' => $request->commitMessage,
-                    ],
-                    $expoConfig
-                );
-
-                // Process assets
-                $this->processAssets($project, $manifest, $platformPath);
+                $updates[$platform] = $this->readPlatformMetadata($platform, $platformPath);
             }
 
+            if (!$updates) {
+                return response()->json(['error' => 'The zip contains no platform folder (ios/ or android/)'], 422);
+            }
+
+            DB::transaction(function () use ($updates, $project, $request, $expoConfig, &$storedDirectories) {
+                foreach ($updates as $platform => $update) {
+                    $manifest = $this->manifestService->createManifest(
+                        $project,
+                        $platform,
+                        $request->runtimeVersion,
+                        [
+                            'commitHash' => $request->commitHash,
+                            'commitMessage' => $request->commitMessage,
+                        ],
+                        $expoConfig
+                    );
+                    $storedDirectories[] = 'updates/' . $manifest->id;
+
+                    $this->storeUpdateFiles($manifest, $update);
+                }
+            });
+
             return response()->json(['message' => 'Update uploaded successfully']);
+        } catch (InvalidUpdateException $e) {
+            return response()->json(['error' => $e->getMessage()], 422);
         } catch (\Exception $e) {
+            // the database is rolled back: remove the files already stored
+            foreach ($storedDirectories as $directory) {
+                Storage::disk(config('expo-updates.assets.disk'))->deleteDirectory($directory);
+            }
+
             return response()->json(['error' => $e->getMessage()], 500);
         } finally {
             // Clean up
@@ -113,81 +148,116 @@ class UploadController extends Controller
     }
 
     /**
-     * Process assets for a platform.
+     * Read and check {platform}/metadata.json: every file it references must exist.
      *
-     * @param Project $project
-     * @param Manifest $manifest
-     * @param string $platformPath
-     * @return void
+     * @return array{platformPath: string, bundle: string, assets: array<int, array{path: string, ext: string}>}
+     * @throws InvalidUpdateException
      */
-    protected function processAssets(Project $project, Manifest $manifest, string $platformPath)
+    protected function readPlatformMetadata(string $platform, string $platformPath): array
     {
-        $files = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($platformPath),
-            \RecursiveIteratorIterator::LEAVES_ONLY
-        );
-        
-        $launchAssetFound = false;
-        $platform = $manifest->platform; // Get the manifest platform
-        
-        // Files to exclude (metadata, not actual assets)
-        $excludedFiles = ['metadata.json', 'expoconfig.json', '.expo-internal'];
-        
-        foreach ($files as $file) {
-            if ($file->isDir()) {
-                continue;
-            }
-
-            $relativePath = substr($file->getPathname(), strlen($platformPath) + 1);
-            $filename = $file->getFilename();
-            
-            // Skip metadata files
-            if (in_array($filename, $excludedFiles) || str_starts_with($filename, '.')) {
-                continue;
-            }
-            
-            $content = file_get_contents($file->getPathname());
-            $fileExtension = pathinfo($file->getFilename(), PATHINFO_EXTENSION);
-            
-            // Detect platform-specific launch bundle
-            // Modern Expo: _expo/static/js/{platform}/index-{hash}.hbc (must match manifest platform)
-            // Legacy: index.bundle
-            // Note: relativePath includes extension, but stored key won't
-            $isLaunchAsset = ($relativePath === 'index.bundle') || 
-                             preg_match("#^_expo/static/js/{$platform}/index-[a-f0-9]+\.(hbc|js)$#", $relativePath);
-            
-            // Determine correct Content-Type
-            // Launch asset (.hbc or .js bundle) should be application/javascript
-            // Other assets use mime type detection
-            if ($isLaunchAsset) {
-                $contentType = 'application/javascript';
-            } elseif ($fileExtension === 'hbc') {
-                // Non-launch .hbc files are octet-stream
-                $contentType = 'application/octet-stream';
-            } else {
-                $contentType = mime_content_type($file->getPathname()) ?: 'application/octet-stream';
-            }
-
-            // Pass Manifest instance to storeAsset for manifest-isolated storage
-            // storeAsset will normalize the key (remove extension) and store extension separately
-            // It also saves the asset directly in the database with the correct manifest_id
-            $asset = $this->assetService->storeAsset(
-                $manifest,
-                $relativePath,
-                $content,
-                $contentType,
-                $fileExtension
-            );
-
-            // Set as launch asset if this is the main bundle
-            if ($asset && $isLaunchAsset && !$launchAssetFound) {
-                $manifest->launch_asset_id = $asset->id;
-                $manifest->save();
-                $launchAssetFound = true;
-            }
-            // Note: All assets (including launch) are already saved by storeAsset()
-            // No need to call $manifest->assets()->save() as it would duplicate
+        $metadataPath = $platformPath . '/metadata.json';
+        if (!is_file($metadataPath)) {
+            throw new InvalidUpdateException("$platform/metadata.json is missing: it lists the bundle and assets of the update");
         }
+
+        $metadata = json_decode(file_get_contents($metadataPath), true);
+        $fileMetadata = is_array($metadata) ? ($metadata['fileMetadata'][$platform] ?? null) : null;
+        if (!is_array($fileMetadata) || empty($fileMetadata['bundle']) || !is_string($fileMetadata['bundle'])) {
+            throw new InvalidUpdateException("$platform/metadata.json has no fileMetadata.$platform.bundle");
+        }
+
+        $bundle = $this->checkedRelativePath($platform, $platformPath, $fileMetadata['bundle']);
+
+        $assets = [];
+        foreach ($fileMetadata['assets'] ?? [] as $index => $asset) {
+            if (!is_array($asset) || empty($asset['path']) || !is_string($asset['path'])) {
+                throw new InvalidUpdateException("$platform/metadata.json: fileMetadata.$platform.assets[$index] has no path");
+            }
+            $assets[] = [
+                'path' => $this->checkedRelativePath($platform, $platformPath, $asset['path']),
+                'ext' => ltrim((string) ($asset['ext'] ?? ''), '.'),
+            ];
+        }
+
+        return ['platformPath' => $platformPath, 'bundle' => $bundle, 'assets' => $assets];
+    }
+
+    /**
+     * @throws InvalidUpdateException
+     */
+    protected function checkedRelativePath(string $platform, string $platformPath, string $path): string
+    {
+        $path = ltrim($path, '/');
+        if (str_contains($path, '..') || $path === '') {
+            throw new InvalidUpdateException("$platform/metadata.json references an invalid path: $path");
+        }
+        if (!is_file($platformPath . '/' . $path)) {
+            throw new InvalidUpdateException("$platform/$path is referenced in $platform/metadata.json but is missing from the zip");
+        }
+
+        return $path;
+    }
+
+    /**
+     * Store the launch bundle and the assets listed in metadata.json.
+     */
+    protected function storeUpdateFiles(Manifest $manifest, array $update): void
+    {
+        $bundlePath = $update['bundle'];
+        $bundleExtension = pathinfo($bundlePath, PATHINFO_EXTENSION) ?: 'js';
+
+        $launchAsset = $this->assetService->storeAsset(
+            $manifest,
+            $bundlePath,
+            file_get_contents($update['platformPath'] . '/' . $bundlePath),
+            'application/javascript',
+            $bundleExtension
+        );
+        $manifest->launch_asset_id = $launchAsset->id;
+        $manifest->save();
+
+        foreach ($update['assets'] as $asset) {
+            $fullPath = $update['platformPath'] . '/' . $asset['path'];
+            $extension = $asset['ext'] ?: pathinfo($asset['path'], PATHINFO_EXTENSION);
+
+            $this->assetService->storeAsset(
+                $manifest,
+                $asset['path'],
+                file_get_contents($fullPath),
+                $this->contentTypeFor($extension, $fullPath),
+                $extension ?: null
+            );
+        }
+    }
+
+    protected function contentTypeFor(string $extension, string $fullPath): string
+    {
+        $types = [
+            'png' => 'image/png',
+            'jpg' => 'image/jpeg',
+            'jpeg' => 'image/jpeg',
+            'gif' => 'image/gif',
+            'webp' => 'image/webp',
+            'bmp' => 'image/bmp',
+            'svg' => 'image/svg+xml',
+            'ttf' => 'font/ttf',
+            'otf' => 'font/otf',
+            'woff' => 'font/woff',
+            'woff2' => 'font/woff2',
+            'json' => 'application/json',
+            'mp3' => 'audio/mpeg',
+            'm4a' => 'audio/mp4',
+            'aac' => 'audio/aac',
+            'wav' => 'audio/wav',
+            'mp4' => 'video/mp4',
+            'html' => 'text/html',
+            'css' => 'text/css',
+            'js' => 'application/javascript',
+            'hbc' => 'application/octet-stream',
+        ];
+
+        return $types[strtolower($extension)]
+            ?? (mime_content_type($fullPath) ?: 'application/octet-stream');
     }
 
     /**
@@ -211,3 +281,4 @@ class UploadController extends Controller
         rmdir($dir);
     }
 }
+

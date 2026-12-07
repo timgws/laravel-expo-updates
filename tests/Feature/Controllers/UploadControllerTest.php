@@ -84,11 +84,21 @@ class UploadControllerTest extends TestCase
             'extra' => ['test' => 'value']
         ]));
 
-        mkdir($tempDir . '/ios', 0755, true);
-        file_put_contents($tempDir . '/ios/test.js', 'console.log("test");');
-
-        mkdir($tempDir . '/android', 0755, true);
-        file_put_contents($tempDir . '/android/test.js', 'console.log("test");');
+        foreach (['ios', 'android'] as $platform) {
+            mkdir($tempDir . "/$platform/_expo/static/js/$platform", 0755, true);
+            mkdir($tempDir . "/$platform/assets", 0755, true);
+            file_put_contents($tempDir . "/$platform/_expo/static/js/$platform/index-abc123.hbc", 'bundle');
+            file_put_contents($tempDir . "/$platform/assets/0123abcd", 'png');
+            file_put_contents($tempDir . "/$platform/index.bundle", 'ignored: not listed in metadata.json');
+            file_put_contents($tempDir . "/$platform/metadata.json", json_encode([
+                'version' => 0,
+                'bundler' => 'metro',
+                'fileMetadata' => [$platform => [
+                    'bundle' => "_expo/static/js/$platform/index-abc123.hbc",
+                    'assets' => [['path' => 'assets/0123abcd', 'ext' => 'png']],
+                ]],
+            ]));
+        }
 
         // Create zip file
         $zip = new ZipArchive();
@@ -127,10 +137,11 @@ class UploadControllerTest extends TestCase
             'metadata->commitMessage' => 'Test commit'
         ]);
 
-        // Verify assets were created
-        $this->assertDatabaseHas('expo_assets', [
-            'key' => 'test.js',
-        ]);
+        // Only the files listed in metadata.json are stored
+        $this->assertDatabaseHas('expo_assets', ['key' => 'index-abc123', 'file_extension' => 'hbc']);
+        $this->assertDatabaseHas('expo_assets', ['key' => '0123abcd', 'file_extension' => 'png', 'content_type' => 'image/png']);
+        $this->assertDatabaseMissing('expo_assets', ['key' => 'index']);
+        $this->assertDatabaseCount('expo_assets', 4);
 
         // Clean up
         unlink($zipPath);
@@ -147,7 +158,7 @@ class UploadControllerTest extends TestCase
                 'commitMessage' => 'Test commit'
             ]);
 
-        $response->assertStatus(500)
+        $response->assertStatus(422)
             ->assertJsonStructure(['error']);
     }
 
@@ -178,7 +189,7 @@ class UploadControllerTest extends TestCase
                 'commitMessage' => 'Test commit'
             ]);
 
-        $response->assertStatus(500)
+        $response->assertStatus(422)
             ->assertJsonStructure(['error']);
 
         // Clean up
