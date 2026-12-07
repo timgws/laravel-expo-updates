@@ -1,3 +1,7 @@
+> **This is a working fork.** The maintained package is
+> [timgws/laravel-expo-updates](https://github.com/timgws/laravel-expo-updates).
+> Please use it, and open issues and pull requests there.
+
 <div align="center">
     <img align="center" src="https://github.com/timgws/laravel-expo-updates/raw/development/assets/expo_updates_icon.png" />
     <h3 align="center">Laravel Expo Updates</h3>
