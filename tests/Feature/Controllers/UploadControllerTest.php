@@ -147,6 +147,121 @@ class UploadControllerTest extends TestCase
         unlink($zipPath);
     }
 
+    /**
+     * Upload an update for ios and android through the real endpoint; each platform gets its
+     * own content for the shared asset key 0123abcd.
+     */
+    protected function uploadUpdate(string $tag): void
+    {
+        $tempDir = storage_path('app/temp/extract_' . uniqid());
+        $zipPath = storage_path('app/temp/update_' . uniqid() . '.zip');
+        mkdir($tempDir, 0755, true);
+        file_put_contents($tempDir . '/expoconfig.json', json_encode(['version' => '1.0.0']));
+        foreach (['ios', 'android'] as $platform) {
+            mkdir($tempDir . "/$platform/_expo/static/js/$platform", 0755, true);
+            mkdir($tempDir . "/$platform/assets", 0755, true);
+            file_put_contents($tempDir . "/$platform/_expo/static/js/$platform/index-abc123.hbc", "bundle-$platform-$tag");
+            file_put_contents($tempDir . "/$platform/assets/0123abcd", "png-$platform-$tag");
+            file_put_contents($tempDir . "/$platform/metadata.json", json_encode([
+                'version' => 0,
+                'bundler' => 'metro',
+                'fileMetadata' => [$platform => [
+                    'bundle' => "_expo/static/js/$platform/index-abc123.hbc",
+                    'assets' => [['path' => 'assets/0123abcd', 'ext' => 'png']],
+                ]],
+            ]));
+        }
+        $zip = new ZipArchive();
+        $zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $this->addDirToZip($zip, $tempDir, '');
+        $zip->close();
+        $this->removeDirectory($tempDir);
+
+        $this->withToken('test-upload-token-123')
+            ->postJson('/expo-updates/test-project/upload', [
+                'file' => new UploadedFile($zipPath, 'test.zip', 'application/zip', null, true),
+                'runtimeVersion' => '1.0.0',
+                'commitHash' => $tag,
+                'commitMessage' => 'Test commit',
+            ])
+            ->assertStatus(200);
+        @unlink($zipPath);
+    }
+
+    protected function assetHeaders(string $platform = 'ios', array $extra = []): array
+    {
+        return array_merge([
+            'expo-protocol-version' => '1',
+            'expo-platform' => $platform,
+            'expo-runtime-version' => '1.0.0',
+            'accept' => 'application/json',
+        ], $extra);
+    }
+
+    /** @test */
+    public function an_uploaded_asset_is_served_by_the_project_route()
+    {
+        $this->uploadUpdate('v1');
+
+        $response = $this->withHeaders($this->assetHeaders())->get('/expo-updates/test-project/asset/0123abcd');
+        $response->assertStatus(200);
+        $this->assertSame('image/png', $response->headers->get('Content-Type'));
+        $this->assertSame('png-ios-v1', $response->streamedContent());
+
+        $bundle = $this->withHeaders($this->assetHeaders())->get('/expo-updates/test-project/asset/index-abc123');
+        $bundle->assertStatus(200);
+        $this->assertSame('bundle-ios-v1', $bundle->streamedContent());
+    }
+
+    /** @test */
+    public function an_uploaded_asset_is_served_by_the_default_route_with_the_project_from_the_header_or_the_config()
+    {
+        $this->uploadUpdate('v1');
+
+        config(['expo-updates.default_project' => null]);
+        $byHeader = $this->withHeaders($this->assetHeaders('ios', ['expo-project-id' => $this->project->id]))
+            ->get('/expo-updates/asset/0123abcd');
+        $byHeader->assertStatus(200);
+        $this->assertSame('image/png', $byHeader->headers->get('Content-Type'));
+        $this->assertSame('png-ios-v1', $byHeader->streamedContent());
+
+        config(['expo-updates.default_project' => 'test-project']);
+        $this->flushHeaders();
+        $byConfig = $this->withHeaders($this->assetHeaders('android'))->get('/expo-updates/asset/0123abcd');
+        $byConfig->assertStatus(200);
+        $this->assertSame('png-android-v1', $byConfig->streamedContent());
+
+        config(['expo-updates.default_project' => null]);
+        $this->flushHeaders();
+        $this->withHeaders($this->assetHeaders())->get('/expo-updates/asset/0123abcd')->assertStatus(404);
+    }
+
+    /** @test */
+    public function a_key_shared_by_several_manifests_resolves_to_the_requested_platform_and_latest_update()
+    {
+        $this->uploadUpdate('v1');
+        $this->travel(1)->minutes();
+        $this->uploadUpdate('v2');
+        $this->assertDatabaseCount('expo_assets', 8);
+
+        $ios = $this->withHeaders($this->assetHeaders('ios'))->get('/expo-updates/test-project/asset/0123abcd');
+        $this->assertSame('png-ios-v2', $ios->streamedContent());
+        $this->flushHeaders();
+        $android = $this->withHeaders($this->assetHeaders('android'))->get('/expo-updates/test-project/asset/0123abcd');
+        $this->assertSame('png-android-v2', $android->streamedContent());
+
+        // the latest file is gone from the disk: the previous one is served, not a 500
+        $latestIos = \LaravelExpoUpdates\Models\Asset::query()
+            ->join('expo_manifests', 'expo_manifests.id', '=', 'expo_assets.manifest_id')
+            ->where('expo_manifests.platform', 'ios')->where('expo_assets.key', '0123abcd')
+            ->orderByDesc('expo_manifests.created_at')->select('expo_assets.*')->first();
+        Storage::disk('public')->delete($latestIos->path);
+        $this->flushHeaders();
+        $fallback = $this->withHeaders($this->assetHeaders('ios'))->get('/expo-updates/test-project/asset/0123abcd');
+        $fallback->assertStatus(200);
+        $this->assertSame('png-ios-v1', $fallback->streamedContent());
+    }
+
     /** @test */
     public function it_handles_invalid_zip_file()
     {

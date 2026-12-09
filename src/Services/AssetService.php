@@ -14,20 +14,46 @@ class AssetService
     /**
      * Get an asset by its key for a specific project.
      *
+     * Assets are unique per (manifest_id, key) since 2026_05_28_000000: the same key can exist
+     * in several manifests (each platform, each update). The choice is deterministic: assets of
+     * the requested platform first, then the most recent manifest, then the asset id; and only
+     * an asset whose file is still on the disk is returned.
+     *
      * @param Project|string $project Project instance or slug
      * @param string $key Asset key
+     * @param string|null $platform Platform asked by the client (expo-platform header), preferred
      * @return Asset|null
      */
-    public function getAsset($project, string $key): ?Asset
+    public function getAsset($project, string $key, ?string $platform = null): ?Asset
     {
         $project = $this->resolveProject($project);
         if (!$project) {
             return null;
         }
 
-        return Asset::where('project_id', $project->id)
-            ->where('key', $key)
-            ->first();
+        $assetsTable = (new Asset())->getTable();
+        $manifestsTable = (new \LaravelExpoUpdates\Models\Manifest())->getTable();
+
+        $query = Asset::query()
+            ->select("{$assetsTable}.*")
+            ->leftJoin($manifestsTable, "{$manifestsTable}.id", '=', "{$assetsTable}.manifest_id")
+            ->where("{$assetsTable}.project_id", $project->id)
+            ->where("{$assetsTable}.key", $key);
+
+        if ($platform) {
+            $query->orderByRaw("CASE WHEN {$manifestsTable}.platform = ? THEN 0 ELSE 1 END", [$platform]);
+        }
+
+        $candidates = $query
+            ->orderByDesc("{$manifestsTable}.created_at")
+            ->orderByDesc("{$assetsTable}.created_at")
+            ->orderBy("{$assetsTable}.id")
+            ->limit(50)
+            ->get();
+
+        $disk = Storage::disk(config('expo-updates.assets.disk'));
+
+        return $candidates->first(fn (Asset $asset) => $asset->path && $disk->exists($asset->path));
     }
 
     /**

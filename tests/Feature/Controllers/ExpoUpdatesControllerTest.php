@@ -165,9 +165,28 @@ class ExpoUpdatesControllerTest extends TestCase
             ->put($asset->path, 'console.log("test");');
 
         $response = $this->withHeaders($this->expoHeaders())
-            ->getJson('/expo-updates/test-project/asset/test.js');
+            ->get('/expo-updates/test-project/asset/test.js');
 
-        $response->assertStatus(404);
+        $response->assertStatus(200);
+        $this->assertStringStartsWith('application/javascript', $response->headers->get('Content-Type'));
+        $this->assertSame('console.log("test");', $response->streamedContent());
+    }
+
+    /** @test */
+    public function it_returns_404_when_the_asset_file_is_missing_from_the_disk()
+    {
+        $manifest = Manifest::factory()->create(['project_id' => $this->project->id, 'platform' => 'ios', 'runtime_version' => '1.0.0']);
+        Asset::factory()->create([
+            'manifest_id' => $manifest->id,
+            'project_id' => $this->project->id,
+            'key' => 'gone.js',
+            'content_type' => 'application/javascript',
+            'path' => 'updates/' . $manifest->id . '/gone.js',
+        ]);
+
+        $this->withHeaders($this->expoHeaders())
+            ->get('/expo-updates/test-project/asset/gone.js')
+            ->assertStatus(404);
     }
 
     /** @test */

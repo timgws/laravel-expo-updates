@@ -184,14 +184,20 @@ class ExpoUpdatesController extends Controller
      * @param string|null $projectSlug
      * @return Response
      */
-    public function asset(Request $request, string $key, ?string $projectSlug = null)
+    public function asset(Request $request)
     {
+        // Read the route parameters by name: Laravel passes them to the action in URL order,
+        // so with {projectSlug}/asset/{key} a positional ($key, $projectSlug) signature got
+        // the slug as the key. The default route asset/{key} has no slug.
+        $key = (string) $request->route('key');
+        $projectSlug = $request->route('projectSlug');
+
         $project = $this->resolveProject($request, $projectSlug);
         if (!$project) {
             return response()->json(['error' => 'Project not found'], 404);
         }
 
-        $asset = $this->assetService->getAsset($project, $key);
+        $asset = $this->assetService->getAsset($project, $key, $request->header('expo-platform'));
 
         if (!$asset) {
             return response()->json(['error' => 'Asset not found'], 404);
