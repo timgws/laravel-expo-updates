@@ -72,6 +72,18 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Request Header Logging
+    |--------------------------------------------------------------------------
+    |
+    | Log every manifest request's headers at debug level. Off by default: it
+    | writes one entry per app launch and the headers include a per-install
+    | identifier (EAS-Client-ID). Turn it on only to debug a client.
+    |
+    */
+    'log_request_headers' => env('EXPO_UPDATES_LOG_REQUEST_HEADERS', false),
+
+    /*
+    |--------------------------------------------------------------------------
     | Server Headers
     |--------------------------------------------------------------------------
     |

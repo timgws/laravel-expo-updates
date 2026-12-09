@@ -169,4 +169,52 @@ class StatsServiceTest extends TestCase
         $this->assertEquals(3, $stats[1]['total']);
         $this->assertEquals(2, $stats[2]['total']);
     }
-} 
+
+    /** @test */
+    public function requests_without_manifest_on_the_same_day_increment_a_single_row()
+    {
+        $this->statsService->recordRequest($this->project, 'ios', '1.0.0');
+        $this->statsService->recordRequest($this->project, 'ios', '1.0.0');
+
+        $rows = UpdateStat::where('project_id', $this->project->id)->get();
+        $this->assertCount(1, $rows);
+        $this->assertSame(2, $rows[0]->count);
+        $this->assertNull($rows[0]->manifest_id);
+    }
+
+    /** @test */
+    public function requests_for_different_manifests_on_the_same_day_are_counted_apart()
+    {
+        $first = \LaravelExpoUpdates\Models\Manifest::factory()->create(['project_id' => $this->project->id, 'platform' => 'ios', 'runtime_version' => '1.0.0']);
+        $second = \LaravelExpoUpdates\Models\Manifest::factory()->create(['project_id' => $this->project->id, 'platform' => 'ios', 'runtime_version' => '1.0.0']);
+
+        $this->statsService->recordRequest($this->project, 'ios', '1.0.0', $first->id);
+        $this->statsService->recordRequest($this->project, 'ios', '1.0.0', $second->id);
+
+        $rows = UpdateStat::where('project_id', $this->project->id)->orderBy('id')->get();
+        $this->assertCount(2, $rows);
+        $this->assertEqualsCanonicalizing([$first->id, $second->id], $rows->pluck('manifest_id')->all());
+        $this->assertSame([1, 1], $rows->pluck('count')->all());
+
+        // the same manifest again increments its own row only
+        $this->statsService->recordRequest($this->project, 'ios', '1.0.0', $first->id);
+        $this->assertSame(2, UpdateStat::where('manifest_id', $first->id)->value('count'));
+        $this->assertSame(1, UpdateStat::where('manifest_id', $second->id)->value('count'));
+    }
+
+    /** @test */
+    public function the_migration_drops_an_application_added_six_column_index()
+    {
+        $migration = require __DIR__ . '/../../../database/migrations/2026_12_09_000000_fix_update_stats_unique_index.php';
+        $migration->down();
+        \Illuminate\Support\Facades\Schema::table('expo_update_stats', function ($table) {
+            $table->unique(['project_id', 'platform', 'runtime_version', 'type', 'date', 'manifest_id'], 'expo_stats_manifest_unique_index');
+        });
+
+        $migration->up();
+
+        $this->assertFalse(\Illuminate\Support\Facades\Schema::hasIndex('expo_update_stats', 'expo_stats_manifest_unique_index'));
+        $this->assertFalse(\Illuminate\Support\Facades\Schema::hasIndex('expo_update_stats', 'expo_stats_unique_index'));
+        $this->assertTrue(\Illuminate\Support\Facades\Schema::hasIndex('expo_update_stats', 'expo_stats_manifest_key_unique_index'));
+    }
+}
