@@ -129,27 +129,25 @@ class StatsService
     {
         $date = now()->startOfDay();
 
+        // Unique key: expo_stats_manifest_key_unique_index. manifest_key is '' when there is no
+        // manifest, so requests without one increment a single row (NULL never matches NULL).
         $attributes = [
             'project_id' => $project->id,
             'platform' => $platform,
             'runtime_version' => $runtimeVersion,
             'type' => $type,
             'date' => $date,
+            'manifest_key' => $manifestId ?? '',
         ];
-
-        // Add manifest_id if provided
-        if ($manifestId) {
-            $attributes['manifest_id'] = $manifestId;
-        }
 
         // Use DB::table()->upsert() for atomic operation to avoid race conditions
         DB::table('expo_update_stats')->upsert(
             array_merge($attributes, [
+                'manifest_id' => $manifestId,
                 'count' => 1,
                 'created_at' => now(),
                 'updated_at' => now(),
             ]),
-            // Unique columns (matching expo_stats_unique_index)
             array_keys($attributes),
             // Update these columns on duplicate
             ['count' => DB::raw('count + 1'), 'updated_at' => now()]

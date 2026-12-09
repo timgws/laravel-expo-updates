@@ -25,6 +25,7 @@ class UpdateStat extends Model implements UpdateStatInterface
     protected $fillable = [
         'project_id',
         'manifest_id',
+        'manifest_key',
         'platform',
         'runtime_version',
         'type',
@@ -41,6 +42,16 @@ class UpdateStat extends Model implements UpdateStatInterface
         'date' => 'date',
         'count' => 'integer'
     ];
+
+    /**
+     * Keep manifest_key (part of the unique index) in step with manifest_id.
+     */
+    protected static function booted(): void
+    {
+        static::saving(function (UpdateStat $stat) {
+            $stat->manifest_key = $stat->manifest_id ?? '';
+        });
+    }
 
     /**
      * Get the project that owns the stat.
