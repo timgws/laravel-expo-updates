@@ -39,7 +39,9 @@ class ExpoUpdatesController extends Controller
      */
     public function manifest(Request $request, ?string $projectSlug = null)
     {
-        \Illuminate\Support\Facades\Log::debug('Manifest request headers', $request->headers->all());
+        if (config('expo-updates.log_request_headers', false)) {
+            \Illuminate\Support\Facades\Log::debug('Manifest request headers', $request->headers->all());
+        }
 
         $project = $this->resolveProject($request, $projectSlug);
         if (!$project) {
